@@ -1,38 +1,43 @@
-
-import { useEffect, useState } from "react";
-import QRCode from "qrcode";
-import { Html5QrcodeScanner } from "html5-qrcode";
+import { useEffect, useMemo, useState } from "react";
+import IncidentForm from "./components/IncidentForm";
+import IncidentCard from "./components/IncidentCard";
+import QRExchange from "./components/QRExchange";
+import RescueCoordinator from "./components/RescueCoordinator";
+import {
+  ROLES,
+  encodeQRPackets,
+  mergeIncidentBatch,
+} from "./utils/syncEngine";
+import {
+  createDemoIncidents,
+  loadDeviceIdentity,
+  loadIncidents,
+  loadSyncLogs,
+  saveDeviceIdentity,
+  saveIncidents,
+  saveSyncLogs,
+} from "./utils/storage";
 import "./App.css";
 
-function App() {
-  const [online, setOnline] = useState(navigator.onLine);
-  const [qrImage, setQrImage] = useState("");
-  const [scanOpen, setScanOpen] = useState(false);
-  const [message, setMessage] = useState("");
+export default function App() {
+  const [realOnline, setRealOnline] = useState(navigator.onLine);
+  const [simulateOffline, setSimulateOffline] = useState(false);
+  const isOnline = realOnline && !simulateOffline;
 
-  const [incidents, setIncidents] = useState(() => {
-    try {
-      return JSON.parse(
-        localStorage.getItem("signal-zero-incidents")
-      ) || [];
-    } catch {
-      return [];
-    }
-  });
+  const [activeTab, setActiveTab] = useState("dashboard");
+  const [identity, setIdentity] = useState(() => loadDeviceIdentity());
+  const [incidents, setIncidents] = useState(() => loadIncidents());
+  const [syncLogs, setSyncLogs] = useState(() => loadSyncLogs());
+  const [duplicatesBlocked, setDuplicatesBlocked] = useState(0);
 
-  const [form, setForm] = useState({
-    type: "Rescue",
-    location: "",
-    severity: "High",
-    people: "1",
-    description: "",
-  });
+  const [notice, setNotice] = useState(null);
+  const [qrPayload, setQrPayload] = useState(null);
+  const [syncingServer, setSyncingServer] = useState(false);
 
   useEffect(() => {
-    const update = () => setOnline(navigator.onLine);
+    const update = () => setRealOnline(navigator.onLine);
     window.addEventListener("online", update);
     window.addEventListener("offline", update);
-
     return () => {
       window.removeEventListener("online", update);
       window.removeEventListener("offline", update);
@@ -40,277 +45,348 @@ function App() {
   }, []);
 
   useEffect(() => {
-    localStorage.setItem(
-      "signal-zero-incidents",
-      JSON.stringify(incidents)
-    );
+    saveIncidents(incidents);
   }, [incidents]);
 
   useEffect(() => {
-    if (!scanOpen) return;
+    saveDeviceIdentity(identity);
+  }, [identity]);
 
-    const scanner = new Html5QrcodeScanner(
-      "qr-reader",
-      { fps: 10, qrbox: { width: 220, height: 220 } },
-      false
-    );
+  useEffect(() => {
+    saveSyncLogs(syncLogs);
+  }, [syncLogs]);
 
-    scanner.render(
-      (decodedText) => {
-        try {
-          const packet = JSON.parse(decodedText);
-
-          if (
-            packet.format !== "SIGNAL_ZERO_V1" ||
-            !packet.incident ||
-            typeof packet.incident.id !== "string" ||
-            typeof packet.incident.location !== "string" ||
-            !packet.incident.id ||
-            !packet.incident.location ||
-            !["Rescue", "Medical", "Flood", "Fire", "Food and Water"].includes(packet.incident.type) ||
-            !["Low", "Medium", "High", "Critical"].includes(packet.incident.severity) ||
-            !Number.isInteger(packet.incident.people) ||
-            packet.incident.people < 1 ||
-            packet.incident.people > 1000000 ||
-            typeof packet.incident.description !== "string" ||
-            typeof packet.incident.revision !== "number"
-          ) {
-            throw new Error("Invalid incident packet");
-          }
-
-          const incoming = packet.incident;
-
-          setIncidents((previous) => {
-            const existing = previous.find(
-              (item) => item.id === incoming.id
-            );
-
-            if (!existing) {
-              setMessage("New incident imported successfully.");
-              return [incoming, ...previous];
-            }
-
-            if (
-              existing.revision === incoming.revision &&
-              JSON.stringify(existing) !== JSON.stringify(incoming)
-            ) {
-              setMessage("Conflict detected. Existing record preserved.");
-              return previous;
-            }
-
-            if (incoming.revision > existing.revision) {
-              setMessage("Newer incident revision imported.");
-              return previous.map((item) =>
-                item.id === incoming.id ? incoming : item
-              );
-            }
-
-            setMessage("Duplicate or older incident ignored.");
-            return previous;
-          });
-
-          setScanOpen(false);
-        } catch {
-          setMessage("Invalid QR packet. No data imported.");
-        }
+  function addLog(action, detail) {
+    setSyncLogs((prev) => [
+      {
+        id: crypto.randomUUID(),
+        at: new Date().toISOString(),
+        action,
+        detail,
       },
-      () => {}
-    );
-
-    return () => {
-      scanner.clear().catch(() => {});
-    };
-  }, [scanOpen]);
-
-  function createIncident(e) {
-    e.preventDefault();
-
-    const incident = {
-      id: crypto.randomUUID(),
-      type: form.type,
-      location: form.location,
-      severity: form.severity,
-      people: Number(form.people),
-      description: form.description,
-      createdAt: new Date().toISOString(),
-      revision: 1,
-    };
-
-    setIncidents((previous) => [incident, ...previous]);
-
-    setForm({
-      type: "Rescue",
-      location: "",
-      severity: "High",
-      people: "1",
-      description: "",
-    });
-
-    setMessage("Incident created successfully.");
+      ...prev.slice(0, 99),
+    ]);
   }
 
-  async function generateQR(incident) {
+  function handleCreateIncident(incident) {
+    setIncidents((prev) => [incident, ...prev]);
+    addLog("CREATED", `${incident.type} at ${incident.location} (${incident.severity})`);
+    setNotice({
+      type: "success",
+      text: `Offline incident saved (${incident.id.slice(0, 8)}). Ready for QR relay.`,
+    });
+  }
+
+  function handleUpdateIncident(updated) {
+    setIncidents((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+    addLog(
+      "UPDATED",
+      `${updated.type} (${updated.id.slice(0, 8)}) → Rev ${updated.revision} [${updated.status}]`
+    );
+    setNotice({
+      type: "success",
+      text: `Updated to Revision ${updated.revision}. History preserved.`,
+    });
+  }
+
+  function handleGenerateQR(list, label) {
     try {
-      const packet = {
-        format: "SIGNAL_ZERO_V1",
-        incident,
-      };
-
-      const image = await QRCode.toDataURL(
-        JSON.stringify(packet),
-        { width: 350, margin: 2, errorCorrectionLevel: "M" }
-      );
-
-      setQrImage(image);
-      setMessage("QR packet generated successfully.");
-    } catch {
-      setMessage("Could not generate QR code.");
+      const encoded = encodeQRPackets(list);
+      setQrPayload({ ...encoded, label });
+      setActiveTab("exchange");
+      addLog("QR_GEN", `Generated ${encoded.chunks.length} QR packet(s) for ${label} (${encoded.totalBytes} B)`);
+    } catch (err) {
+      setNotice({ type: "error", text: err.message || "Could not generate QR packet." });
     }
   }
 
-  function closeQR() {
-    setQrImage("");
+  function handleImportIncidents(incomingArray, sourceLabel) {
+    const { nextIncidents, stats } = mergeIncidentBatch(incidents, incomingArray, {
+      incrementHop: true,
+    });
+
+    setIncidents(nextIncidents);
+
+    if (stats.duplicate > 0) {
+      setDuplicatesBlocked((c) => c + stats.duplicate);
+    }
+
+    const parts = [];
+    if (stats.created) parts.push(`${stats.created} new`);
+    if (stats.updated) parts.push(`${stats.updated} updated`);
+    if (stats.duplicate) parts.push(`${stats.duplicate} duplicate(s) blocked`);
+    if (stats.conflict) parts.push(`${stats.conflict} conflict(s)`);
+    if (stats.invalid) parts.push(`${stats.invalid} invalid`);
+
+    const summaryText = parts.join(", ") || "No changes";
+    addLog("SYNC_IN", `${sourceLabel}: ${summaryText}`);
+
+    if (stats.created > 0 || stats.updated > 0) {
+      return {
+        type: "success",
+        title: "Sync Successful",
+        detail: `${sourceLabel}: ${summaryText}.`,
+      };
+    }
+    if (stats.duplicate > 0) {
+      return {
+        type: "warning",
+        title: "Duplicate Caught & Ignored",
+        detail: `${sourceLabel}: ${summaryText}. Existing local records preserved.`,
+      };
+    }
+    return {
+      type: "error",
+      title: "Conflict or Invalid Data",
+      detail: `${sourceLabel}: ${summaryText}.`,
+    };
   }
+
+  async function handleSyncToServer() {
+    if (!isOnline || incidents.length === 0) return;
+    setSyncingServer(true);
+    try {
+      const res = await fetch("/api/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ incidents }),
+      });
+      if (!res.ok) throw new Error(`Server returned ${res.status}`);
+      const data = await res.json();
+      addLog(
+        "CENTRAL_SYNC",
+        `Uploaded to central server: ${data.summary?.created || 0} created, ${data.summary?.updated || 0} updated, ${data.summary?.duplicates || 0} duplicates`
+      );
+      setNotice({
+        type: "success",
+        text: `Central Sync Complete (${data.summary?.totalOnServer || 0} total on server).`,
+      });
+    } catch {
+      setNotice({
+        type: "error",
+        text: "Central server unreachable (offline or backend not running). Data remains safe locally.",
+      });
+    } finally {
+      setSyncingServer(false);
+    }
+  }
+
+  function handleLoadDemo() {
+    const demos = createDemoIncidents(identity.deviceId);
+    const result = handleImportIncidents(demos, "Demo Scenario");
+    setNotice({ type: result.type === "error" ? "error" : "success", text: result.detail });
+  }
+
+  function handleClearAll() {
+    setIncidents([]);
+    setSyncLogs([]);
+    setDuplicatesBlocked(0);
+    setQrPayload(null);
+    setNotice({ type: "info", text: "Local device storage cleared." });
+  }
+
+  const stats = useMemo(() => {
+    const openCount = incidents.filter((i) => i.status !== "Resolved").length;
+    const criticalCount = incidents.filter((i) => i.severity === "Critical" && i.status !== "Resolved").length;
+    const totalPeople = incidents.reduce((sum, i) => sum + (Number(i.people) || 0), 0);
+    return { openCount, criticalCount, totalPeople };
+  }, [incidents]);
 
   return (
     <div className="app">
       <header className="header">
-        <div>
-          <h1>SIGNAL <span>ZERO</span></h1>
+        <div className="brand">
+          <h1>
+            SIGNAL <span>ZERO</span>
+          </h1>
           <p>COMMUNICATION WITHOUT INTERNET</p>
         </div>
-        <div className={online ? "status online" : "status offline"}>
-          {online ? "ONLINE" : "OFFLINE MODE"}
+
+        <div className="header-controls">
+          <div className="identity-pill">
+            <span>Device: <code>{identity.deviceId}</code></span>
+            <select
+              aria-label="Operator Role"
+              value={identity.role}
+              onChange={(e) => setIdentity({ ...identity, role: e.target.value })}
+            >
+              {ROLES.map((r) => (
+                <option key={r} value={r}>{r}</option>
+              ))}
+            </select>
+          </div>
+
+          <button
+            className={`status-toggle ${isOnline ? "status-online" : "status-offline"}`}
+            onClick={() => setSimulateOffline((v) => !v)}
+            title="Click to simulate Offline Mode for live demonstrations"
+          >
+            <span className="dot" />
+            {isOnline ? "ONLINE (CLICK TO SIMULATE OFFLINE)" : simulateOffline ? "SIMULATED OFFLINE" : "OFFLINE MODE"}
+          </button>
+
+          {isOnline && (
+            <button
+              className="btn-primary btn-sm"
+              disabled={syncingServer || incidents.length === 0}
+              onClick={handleSyncToServer}
+            >
+              {syncingServer ? "SYNCING..." : "UPLOAD TO CENTRAL"}
+            </button>
+          )}
         </div>
       </header>
 
-      <main className="container">
-        <section className="welcome">
-          <p className="eyebrow">EMERGENCY RESPONSE NETWORK</p>
-          <h2>Local Coordination Dashboard</h2>
-          <p>Create, exchange and manage emergency reports without depending on internet connectivity.</p>
-        </section>
+      <nav className="nav-tabs">
+        <button
+          className={activeTab === "dashboard" ? "tab active" : "tab"}
+          onClick={() => setActiveTab("dashboard")}
+        >
+          Dashboard & Report
+        </button>
+        <button
+          className={activeTab === "exchange" ? "tab active" : "tab"}
+          onClick={() => setActiveTab("exchange")}
+        >
+          QR Exchange {qrPayload ? "●" : ""}
+        </button>
+        <button
+          className={activeTab === "coordinator" ? "tab active" : "tab"}
+          onClick={() => setActiveTab("coordinator")}
+        >
+          Rescue Coordinator ({stats.openCount})
+        </button>
+        <button
+          className={activeTab === "logs" ? "tab active" : "tab"}
+          onClick={() => setActiveTab("logs")}
+        >
+          Sync Log ({syncLogs.length})
+        </button>
+      </nav>
 
+      <main className="container">
         <section className="stats">
           <div className="stat-card">
             <span>ACTIVE INCIDENTS</span>
-            <h2>{incidents.length}</h2>
+            <h2>{stats.openCount}</h2>
+            <small>{stats.criticalCount} Critical</small>
           </div>
           <div className="stat-card">
             <span>PEOPLE AFFECTED</span>
-            <h2>{incidents.reduce((sum, item) => sum + item.people, 0)}</h2>
+            <h2>{stats.totalPeople}</h2>
+            <small>Across {incidents.length} total reports</small>
+          </div>
+          <div className="stat-card">
+            <span>DUPLICATES CAUGHT</span>
+            <h2 className="amber">{duplicatesBlocked}</h2>
+            <small>Prevented double-counting</small>
           </div>
           <div className="stat-card">
             <span>NETWORK STATUS</span>
-            <h2 className={online ? "green" : "orange"}>
-              {online ? "Connected" : "Offline"}
+            <h2 className={isOnline ? "green" : "orange"}>
+              {isOnline ? "Connected" : "Offline"}
             </h2>
+            <small>{isOnline ? "Central upload ready" : "QR relay active"}</small>
           </div>
         </section>
 
-        {message && (
-          <div className="notice">
-            {message}
-            <button className="dismiss" onClick={() => setMessage("")}>×</button>
+        {notice && (
+          <div className={`notice notice-${notice.type || "info"}`}>
+            <span>{notice.text}</span>
+            <button className="dismiss" onClick={() => setNotice(null)}>×</button>
           </div>
         )}
 
-        <section className="content-grid">
-          <div className="panel">
-            <h3>＋ Create Emergency Incident</h3>
-            <p className="muted">Record an emergency on this device.</p>
+        {activeTab === "dashboard" && (
+          <section className="content-grid">
+            <IncidentForm identity={identity} onCreate={handleCreateIncident} />
 
-            <form onSubmit={createIncident}>
-              <label>Incident type</label>
-              <select value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value })}>
-                <option>Rescue</option>
-                <option>Medical</option>
-                <option>Flood</option>
-                <option>Fire</option>
-                <option>Food and Water</option>
-              </select>
+            <div className="panel">
+              <div className="panel-header">
+                <div>
+                  <h3>Local Incident Records</h3>
+                  <p className="muted">Stored offline on this device. Sync via QR anytime.</p>
+                </div>
+                <div className="panel-tools">
+                  <button className="btn-secondary btn-sm" onClick={handleLoadDemo}>
+                    LOAD DEMO DATA
+                  </button>
+                  {incidents.length > 0 && (
+                    <button className="btn-ghost btn-sm" onClick={handleClearAll}>
+                      CLEAR
+                    </button>
+                  )}
+                </div>
+              </div>
 
-              <label>Location</label>
-              <input required placeholder="Enter location" value={form.location} onChange={(e) => setForm({ ...form, location: e.target.value })} />
+              {incidents.length === 0 ? (
+                <div className="empty">
+                  <h3>No incidents recorded yet</h3>
+                  <p>Create an emergency report on the left, scan a QR code, or load demo data.</p>
+                </div>
+              ) : (
+                <div className="incident-list">
+                  {incidents.map((item) => (
+                    <IncidentCard
+                      key={item.id}
+                      item={item}
+                      identity={identity}
+                      onGenerateQR={handleGenerateQR}
+                      onUpdateIncident={handleUpdateIncident}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
 
-              <label>Severity</label>
-              <select value={form.severity} onChange={(e) => setForm({ ...form, severity: e.target.value })}>
-                <option>Low</option>
-                <option>Medium</option>
-                <option>High</option>
-                <option>Critical</option>
-              </select>
+        {activeTab === "exchange" && (
+          <QRExchange
+            incidents={incidents}
+            qrPayload={qrPayload}
+            onClearQR={() => setQrPayload(null)}
+            onGenerateBatchQR={handleGenerateQR}
+            onImportIncidents={handleImportIncidents}
+          />
+        )}
 
-              <label>Number of people affected</label>
-              <input type="number" min="1" max="1000000" required value={form.people} onChange={(e) => setForm({ ...form, people: e.target.value })} />
+        {activeTab === "coordinator" && (
+          <RescueCoordinator
+            incidents={incidents}
+            identity={identity}
+            onGenerateQR={handleGenerateQR}
+            onUpdateIncident={handleUpdateIncident}
+          />
+        )}
 
-              <label>Description</label>
-              <textarea required value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />
-
-              <button type="submit">+ CREATE INCIDENT</button>
-            </form>
-          </div>
-
-          <div className="panel">
-            <h3>Incident Records</h3>
-            <p className="muted">Reports stored on this device</p>
-
-            {incidents.length === 0 ? (
+        {activeTab === "logs" && (
+          <section className="panel">
+            <h3>Device Sync & Audit Log</h3>
+            <p className="muted">Chronological record of local creations, updates, QR hops, and duplicate blocks.</p>
+            {syncLogs.length === 0 ? (
               <div className="empty">
-                <h3>No incidents yet</h3>
-                <p>Create your first emergency report.</p>
+                <h3>No sync events yet</h3>
+                <p>Actions you take will appear here.</p>
               </div>
             ) : (
-              <div className="incident-list">
-                {incidents.map((item) => (
-                  <div className="incident" key={item.id}>
-                    <div className="incident-top">
-                      <strong>{item.type}</strong>
-                      <span className="severity">{item.severity}</span>
-                    </div>
-                    <p>📍 {item.location}</p>
-                    <p>👥 {item.people} people affected</p>
-                    <p>{item.description}</p>
-                    <small>ID: {item.id.slice(0, 8)} · Revision: {item.revision}</small>
-                    <button className="qr-button" onClick={() => generateQR(item)}>
-                      GENERATE QR
-                    </button>
+              <div className="log-list">
+                {syncLogs.map((log) => (
+                  <div className="log-item" key={log.id}>
+                    <span className="log-badge">{log.action}</span>
+                    <span className="log-detail">{log.detail}</span>
+                    <small>{new Date(log.at).toLocaleTimeString()}</small>
                   </div>
                 ))}
               </div>
             )}
-          </div>
-        </section>
+          </section>
+        )}
 
-        <section className="exchange-panel">
-          <h3>Device-to-Device Exchange</h3>
-          <p>Exchange emergency incident packets between nearby devices.</p>
-
-          <button onClick={() => { setMessage(""); setScanOpen(true); }}>
-            SCAN QR CODE
-          </button>
-
-          {scanOpen && (
-            <div className="scanner-box">
-              <div id="qr-reader"></div>
-              <button className="cancel-button" onClick={() => setScanOpen(false)}>CLOSE SCANNER</button>
-            </div>
-          )}
-
-          {qrImage && (
-            <div className="qr-modal">
-              <h3>Incident QR Packet</h3>
-              <img src={qrImage} alt="Incident QR code" />
-              <p>Show this QR code to another device.</p>
-              <button onClick={closeQR}>CLOSE</button>
-            </div>
-          )}
-        </section>
-
-        <footer>SIGNAL ZERO · OFFLINE-FIRST EMERGENCY COORDINATION</footer>
+        <footer className="footer">
+          SIGNAL ZERO · OFFLINE-FIRST EMERGENCY COORDINATION · "WHEN EVERYTHING ELSE GOES SILENT, SIGNAL ZERO KEEPS THE INFORMATION MOVING."
+        </footer>
       </main>
     </div>
   );
 }
-
-export default App;
